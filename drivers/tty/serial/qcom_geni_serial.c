@@ -2107,23 +2107,59 @@ static int qcom_geni_serial_suspend(struct device *dev)
 
 	/*
 	 * When no_console_suspend is set the console must remain active
-	 * across system sleep, so skip the force suspend path.
+	 * across system sleep, so skip the vote release.
 	 */
 	if (!console_suspend_enabled && uart_console(uport))
 		return 0;
 
-	return pm_runtime_force_suspend(dev);
+	/*
+	 * Disable runtime PM before checking the status, as
+	 * pm_runtime_force_suspend() did. Otherwise a dedicated wake IRQ could
+	 * runtime-resume a closed port after the check, before the wake IRQs
+	 * are armed, and the port would hold its votes for the whole sleep.
+	 */
+	pm_runtime_disable(dev);
+
+	/* A closed port is runtime suspended and has released its votes. */
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+
+	/*
+	 * The serial core cannot runtime-suspend the port here (the PM core
+	 * holds a runtime PM reference on every device for the whole system
+	 * sleep transition), so the baud-rate OPP vote and the interconnect
+	 * bandwidth vote would stay in RPMh's sleep set and keep the CX rail
+	 * from collapsing. Release the votes, but keep the serial engine
+	 * clocked and its pins in the default state: on the Surface Pro 11,
+	 * power-collapsing the engine with pm_runtime_force_suspend() can
+	 * leave the link to the Surface Aggregator EC dead after resume.
+	 */
+	if (port->se.has_opp)
+		dev_pm_opp_set_rate(dev, 0);
+	ret = geni_icc_disable(&port->se);
+	if (ret) {
+		if (port->se.has_opp && port->clk_rate)
+			dev_pm_opp_set_rate(dev, port->clk_rate);
+		pm_runtime_enable(dev);
+	}
+	return ret;
 }
 
 static int qcom_geni_serial_resume(struct device *dev)
 {
-	int ret;
+	int ret = 0;
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
 
 	if (console_suspend_enabled || !uart_console(uport)) {
-		ret = pm_runtime_force_resume(dev);
+		/* Restore the votes only if suspend released them. */
+		if (!pm_runtime_status_suspended(dev)) {
+			ret = geni_icc_enable(&port->se);
+			if (!ret && port->se.has_opp && port->clk_rate)
+				ret = dev_pm_opp_set_rate(dev, port->clk_rate);
+		}
+		pm_runtime_enable(dev);
 		if (ret)
 			return ret;
 	}
