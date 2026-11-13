@@ -19,6 +19,7 @@ config QCOM_ADSP_PWR_LMTS
 	tristate "Qualcomm ADSP power-limits Modern Standby notification"
 	depends on RPMSG
 	depends on ARCH_QCOM || COMPILE_TEST
+	default m if ARCH_QCOM
 	help
 	  Tell the ADSP when the system enters and leaves suspend, like the
 	  Windows PEP does, so it stops its power-limits timer while the
