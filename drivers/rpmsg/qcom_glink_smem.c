@@ -9,7 +9,10 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/slab.h>
@@ -39,6 +42,7 @@ struct qcom_glink_smem {
 	struct device dev;
 
 	int irq;
+	bool irq_masked;
 	struct qcom_glink *glink;
 
 	struct mbox_client mbox_client;
@@ -224,6 +228,54 @@ static void qcom_glink_smem_release(struct device *dev)
 	kfree(smem);
 }
 
+/*
+ * The edge interrupt is IRQF_NO_SUSPEND, so by default any message from the
+ * remote wakes the system. Where the remote talks without anything to wake
+ * for (the ADSP's charger firmware sends pmic_glink notifications every few
+ * seconds while a charger is connected), userspace can switch the edge's
+ * wakeup off. The interrupt is then masked at the IPCC for the noirq phase,
+ * where it can no longer wake the SoC, and messages that arrived in the
+ * meantime are handled when it is unmasked again.
+ */
+static int qcom_glink_smem_suspend_noirq(struct device *dev)
+{
+	struct qcom_glink_smem *smem = container_of(dev, struct qcom_glink_smem, dev);
+
+	if (device_may_wakeup(dev))
+		return 0;
+
+	disable_irq(smem->irq);
+	smem->irq_masked = true;
+
+	return 0;
+}
+
+static int qcom_glink_smem_resume_noirq(struct device *dev)
+{
+	struct qcom_glink_smem *smem = container_of(dev, struct qcom_glink_smem, dev);
+
+	if (smem->irq_masked) {
+		smem->irq_masked = false;
+		enable_irq(smem->irq);
+		/*
+		 * Read whatever the remote queued while masked, in case the
+		 * IPCC dropped the signal instead of holding it pending.
+		 */
+		generic_handle_irq_safe(smem->irq);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops qcom_glink_smem_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_glink_smem_suspend_noirq,
+				  qcom_glink_smem_resume_noirq)
+};
+
+static const struct device_type qcom_glink_smem_type = {
+	.pm = &qcom_glink_smem_pm_ops,
+};
+
 struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 						 struct device_node *node)
 {
@@ -246,6 +298,7 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	dev->parent = parent;
 	dev->of_node = node;
 	dev->release = qcom_glink_smem_release;
+	dev->type = &qcom_glink_smem_type;
 	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
 	ret = device_register(dev);
 	if (ret) {
@@ -320,6 +373,9 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 		goto err_put_dev;
 	}
 
+	/* Mask at the IPCC on disable, or the edge still wakes the SoC */
+	irq_set_status_flags(smem->irq, IRQ_DISABLE_UNLAZY);
+
 	smem->mbox_client.dev = &smem->dev;
 	smem->mbox_client.knows_txdone = true;
 	smem->mbox_chan = mbox_request_channel(&smem->mbox_client, 0);
@@ -353,6 +409,7 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	smem->glink = glink;
 
+	device_init_wakeup(dev, true);
 	enable_irq(smem->irq);
 
 	return smem;
@@ -372,6 +429,13 @@ void qcom_glink_smem_unregister(struct qcom_glink_smem *smem)
 	struct qcom_glink *glink = smem->glink;
 
 	disable_irq(smem->irq);
+
+	/*
+	 * qcom_glink_native_remove() unregisters every child of the edge
+	 * device, which would take the wakeup source's sysfs device with it
+	 * and leave device_del() to unregister it a second time.
+	 */
+	device_init_wakeup(&smem->dev, false);
 
 	qcom_glink_native_remove(glink);
 
